@@ -1,5 +1,5 @@
-/* Philos 电话 v14：保活音频 60 秒循环 + 掉线自动重播守护 + 灵动岛卡片
-   另含：回来补课 / 拨出电话三结果 / 通话小窗最高层 / 微信红点兜底 / 深色开关 / 大组件配色纠正 /
+/* Philos 电话 v15：保活自检（后台是否还在跑）+ 通知双通道兜底 + 60 秒循环 + 掉线守护 + 补课
+   另含：拨出电话三结果 / 通话小窗最高层 / 微信红点兜底 / 深色开关 / 大组件配色纠正 /
         分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 上限 120 */
 (function () {
     "use strict";
@@ -13,9 +13,11 @@
     var PAT_IV_KEY = "philos_pat_interval";
     var KA_KEY = "philos_keepalive";
     var LAST_KEY = "philos_last_active";
+    var HB_KEY = "philos_hb";
     var CAP_MIN = 120;
 
     var view = null, listEl = null, nameEl = null, avatarEl = null, bgEl = null, unreadTimer = null, syncTimer = null;
+    var hb = { ts: 0, fg: 0, bg: 0 };
 
     function $(id) { return document.getElementById(id); }
     function mainData() { try { return JSON.parse(localStorage.getItem(MAIN_KEY) || "{}"); } catch (e) { return {}; } }
@@ -23,6 +25,10 @@
     function pad(n) { return n < 10 ? "0" + n : "" + n; }
     function fmtDur(sec) { return pad(Math.floor(sec / 60)) + ":" + pad(sec % 60); }
     function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+    function clock(ts) {
+        var d = new Date(Number(ts) || Date.now());
+        return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+    }
 
     function phoneData() {
         var d = null;
@@ -80,8 +86,100 @@
         return /^(data:image\/|https?:\/\/|blob:)/.test(raw) ? raw : "";
     }
 
-    /* ================= 无声保活（60 秒循环） + 灵动岛卡片 + 守护 ================= */
-    var ka = { audio: null, uri: "", hooked: false, guard: null, lastPlay: 0 };
+    /* ================= 保活自检：后台到底有没有在跑 ================= */
+    function loadHb() {
+        var v = null;
+        try { v = JSON.parse(localStorage.getItem(HB_KEY) || "null"); } catch (e) { v = null; }
+        if (!v || typeof v !== "object") v = {};
+        hb.ts = Number(v.ts) || 0;
+        hb.fg = Number(v.fg) || 0;
+        hb.bg = Number(v.bg) || 0;
+    }
+    function saveHb() {
+        try { localStorage.setItem(HB_KEY, JSON.stringify({ ts: hb.ts, fg: hb.fg, bg: hb.bg })); } catch (e) {}
+    }
+    function beat() {
+        hb.ts = Date.now();
+        if (document.hidden) hb.bg++;
+        else hb.fg++;
+        saveHb();
+        updateHbRow();
+    }
+
+    function ensureHbRow() {
+        var page = document.querySelector('[data-page="permission"]');
+        if (!page || page.querySelector("[data-philos-hb-row]")) return;
+        var row = document.createElement("div");
+        row.className = "group-card control-card";
+        row.setAttribute("data-philos-hb-row", "1");
+        row.innerHTML =
+            '<div class="card-title">保活自检</div>' +
+            '<div class="control-row"><span class="control-label">后台运行次数</span><span class="control-value" data-hb="bg">0</span></div>' +
+            '<div class="control-row"><span class="control-label">最近一次心跳</span><span class="control-value" data-hb="ts">—</span></div>' +
+            '<div class="control-row"><span class="control-label">通知状态</span><span class="control-value" data-hb="notify">—</span></div>' +
+            '<div class="ahb-tip" data-hb="tip"></div>' +
+            '<div class="control-block"><button class="wide-btn" data-hb-act="reset" type="button">清零重新测</button></div>';
+        row.addEventListener("click", function (e) {
+            var btn = e.target.closest ? e.target.closest("[data-hb-act]") : null;
+            if (!btn) return;
+            hb.bg = 0; hb.fg = 0; hb.ts = Date.now();
+            saveHb();
+            updateHbRow();
+        });
+        page.appendChild(row);
+        updateHbRow();
+    }
+
+    function notifyStatusText() {
+        try {
+            if (!("Notification" in window)) return "不支持（需添加到主屏幕）";
+            if (Notification.permission === "granted") return "已授权";
+            if (Notification.permission === "denied") return "被拒绝";
+            return "未申请";
+        } catch (e) { return "未知"; }
+    }
+
+    function updateHbRow() {
+        var row = document.querySelector("[data-philos-hb-row]");
+        if (!row) return;
+        var bgEl2 = row.querySelector('[data-hb="bg"]');
+        var tsEl = row.querySelector('[data-hb="ts"]');
+        var nEl = row.querySelector('[data-hb="notify"]');
+        var tip = row.querySelector('[data-hb="tip"]');
+        if (bgEl2) bgEl2.textContent = hb.bg + " 次";
+        if (tsEl) tsEl.textContent = hb.ts ? clock(hb.ts) : "—";
+        if (nEl) nEl.textContent = notifyStatusText();
+        if (tip) {
+            if (hb.bg > 2) tip.textContent = "后台有心跳 → 页面没被挂起，收不到通知是通知通道的问题（看下面「通知状态」）。";
+            else tip.textContent = "后台心跳为 0 → 系统把网页挂起了，本地通知发不出来，只能靠服务器推送。";
+        }
+    }
+
+    /* ================= 通知双通道兜底 ================= */
+    function hookNotification() {
+        try {
+            if (!window.ServiceWorkerRegistration) return;
+            var proto = window.ServiceWorkerRegistration.prototype;
+            if (!proto.showNotification || proto.showNotification.__philos) return;
+            var orig = proto.showNotification;
+            var wrapped = function (title, opts) {
+                var self = this;
+                var p;
+                try { p = orig.call(self, title, opts); } catch (e) { p = null; }
+                if (p && p.catch) {
+                    p.catch(function () {
+                        try { new Notification(title, opts); } catch (e) {}
+                    });
+                }
+                return p || Promise.resolve();
+            };
+            wrapped.__philos = true;
+            proto.showNotification = wrapped;
+        } catch (e) {}
+    }
+
+    /* ================= 无声保活（60 秒循环） ================= */
+    var ka = { audio: null, uri: "", hooked: false, guard: null };
 
     function silentUri() {
         if (ka.uri) return ka.uri;
@@ -152,7 +250,6 @@
         if (localStorage.getItem(KA_KEY) !== "1") return;
         var a = ensureAudio();
         if (!a) return;
-        ka.lastPlay = Date.now();
         try {
             var p = a.play();
             if (p && p.then) p.then(applyMediaSession).catch(function () {});
@@ -166,7 +263,6 @@
         try { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused"; } catch (e) {}
     }
 
-    /* 守护：每 25 秒检查一次，被系统打断就自动重播；平时保持卡片在 */
     function startKaGuard() {
         if (ka.guard) return;
         ka.guard = setInterval(function () {
@@ -894,6 +990,7 @@
             "[data-philos-theme-row],[data-philos-ka-row]{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;min-height:52px;}" +
             "[data-philos-theme-row] > span,[data-philos-ka-row] > span{font-size:16px;color:var(--text-primary);}" +
             "[data-philos-theme-row] .switch,[data-philos-ka-row] .switch{flex:0 0 auto;margin:0;}" +
+            ".ahb-tip{font-size:12px;line-height:1.5;color:var(--text-secondary);padding:2px 16px 12px;}" +
             "#cardCats,#cardCats.cat-scroll,[data-sub-chips].ck-chips{display:flex !important;flex-wrap:wrap !important;align-items:center !important;" +
                 "gap:8px !important;overflow:visible !important;overflow-x:visible !important;white-space:normal !important;" +
                 "padding:4px 16px 10px !important;height:auto !important;max-height:none !important;}" +
@@ -1089,10 +1186,13 @@
 
     function init() {
         injectStyles();
+        hookNotification();
+        loadHb();
         loadModule("fixes.js");
         buildCatSheet();
         ensureThemeRow();
         ensureKeepAliveRow();
+        ensureHbRow();
         normalizeHeroColors();
         syncBubblePreset();
         capIntervals();
@@ -1104,9 +1204,11 @@
 
         if (unreadTimer) clearInterval(unreadTimer);
         unreadTimer = setInterval(function () {
+            beat();
             if (document.hidden) return;
             ensureThemeRow();
             ensureKeepAliveRow();
+            ensureHbRow();
             syncBubblePreset();
             refreshPhoneBadge();
             refreshWxBadgeFallback();
@@ -1131,6 +1233,7 @@
             syncBubblePreset();
             tryKeepAlive();
             catchUp();
+            updateHbRow();
         });
         window.addEventListener("focus", function () { syncBubblePreset(); refreshWxBadgeFallback(); tryKeepAlive(); });
         window.addEventListener("pagehide", function () {
