@@ -1,5 +1,5 @@
-/* Philos 电话 v11：拨出电话有接通/未接听/对方挂断三种结果（接通在 10 秒内任意时刻，接通后只有你能挂断）
-   另含：通话小窗最高层 / 微信未读红点兜底 / 深色开关 / 大组件配色纠正 / 分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 间隔上限 120 */
+/* Philos 电话 v12：无声保活 + 回来补课 + 拨出电话三结果 + 通话小窗最高层 + 微信红点兜底
+   另含：深色开关 / 大组件配色纠正 / 分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 间隔上限 120 */
 (function () {
     "use strict";
 
@@ -10,6 +10,8 @@
     var WORD_KEY = "philos_words";
     var WX_KEY = "philos_wechat";
     var PAT_IV_KEY = "philos_pat_interval";
+    var KA_KEY = "philos_keepalive";
+    var LAST_KEY = "philos_last_active";
     var CAP_MIN = 120;
 
     var view = null, listEl = null, nameEl = null, avatarEl = null, bgEl = null, unreadTimer = null, syncTimer = null;
@@ -19,6 +21,7 @@
     function saveMain(d) { try { localStorage.setItem(MAIN_KEY, JSON.stringify(d)); } catch (e) {} }
     function pad(n) { return n < 10 ? "0" + n : "" + n; }
     function fmtDur(sec) { return pad(Math.floor(sec / 60)) + ":" + pad(sec % 60); }
+    function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
     function phoneData() {
         var d = null;
@@ -74,6 +77,198 @@
         }
         var raw = mainData().taAvatar || "";
         return /^(data:image\/|https?:\/\/|blob:)/.test(raw) ? raw : "";
+    }
+
+    /* ================= 无声保活 ================= */
+    var ka = { audio: null, uri: "" };
+
+    function silentUri() {
+        if (ka.uri) return ka.uri;
+        try {
+            var rate = 8000, sec = 2, n = rate * sec;
+            var buf = new ArrayBuffer(44 + n);
+            var v = new DataView(buf);
+            function w(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+            w(0, "RIFF"); v.setUint32(4, 36 + n, true); w(8, "WAVE"); w(12, "fmt ");
+            v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+            v.setUint32(24, rate, true); v.setUint32(28, rate, true);
+            v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+            w(36, "data"); v.setUint32(40, n, true);
+            for (var i = 0; i < n; i++) v.setUint8(44 + i, 128);
+            var bytes = new Uint8Array(buf), bin = "";
+            for (var j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+            ka.uri = "data:audio/wav;base64," + btoa(bin);
+        } catch (e) { ka.uri = ""; }
+        return ka.uri;
+    }
+
+    function ensureAudio() {
+        if (ka.audio) return ka.audio;
+        var uri = silentUri();
+        if (!uri) return null;
+        var a = document.createElement("audio");
+        a.src = uri;
+        a.loop = true;
+        a.volume = 0.02;
+        a.setAttribute("playsinline", "");
+        a.setAttribute("webkit-playsinline", "");
+        a.preload = "auto";
+        a.style.display = "none";
+        document.body.appendChild(a);
+        ka.audio = a;
+        return a;
+    }
+
+    function tryKeepAlive() {
+        if (localStorage.getItem(KA_KEY) !== "1") return;
+        var a = ensureAudio();
+        if (!a) return;
+        try {
+            var p = a.play();
+            if (p && p.catch) p.catch(function () {});
+        } catch (e) {}
+    }
+
+    function stopKeepAlive() {
+        if (!ka.audio) return;
+        try { ka.audio.pause(); } catch (e) {}
+    }
+
+    function ensureKeepAliveRow() {
+        var page = document.querySelector('[data-page="main"]');
+        if (!page || page.querySelector("[data-philos-ka-row]")) return;
+        var themeRow = page.querySelector("[data-philos-theme-row]");
+        var row = document.createElement("div");
+        row.className = "settings-item";
+        row.setAttribute("data-philos-ka-row", "1");
+        row.innerHTML = '<span>后台保活（无声播放）</span><label class="switch"><input type="checkbox" data-philos-ka><span class="switch-track"></span></label>';
+        var input = row.querySelector("[data-philos-ka]");
+        if (input) {
+            input.checked = localStorage.getItem(KA_KEY) === "1";
+            input.addEventListener("change", function (e) {
+                var on = !!e.target.checked;
+                try { localStorage.setItem(KA_KEY, on ? "1" : "0"); } catch (err) {}
+                if (on) tryKeepAlive();
+                else stopKeepAlive();
+            });
+        }
+        if (themeRow && themeRow.parentNode) themeRow.parentNode.insertBefore(row, themeRow.nextSibling);
+        else page.appendChild(row);
+    }
+
+    /* ================= 回来补课 ================= */
+    var catching = false;
+
+    function cardPool() {
+        var d = mainData();
+        var text = [], emoji = [], sticker = [], status = [];
+        (d.cards || []).forEach(function (c) {
+            if (!c || typeof c.content !== "string" || !c.content) return;
+            if (c.kind === "text") text.push(c.content);
+            else if (c.kind === "emoji") emoji.push(c.content);
+            else if (c.kind === "sticker" && /^(data:image\/|https?:\/\/|blob:|idb:\/\/)/.test(c.content)) sticker.push(c.content);
+            else if (c.kind === "status") status.push(c.content);
+        });
+        return { text: text, emoji: emoji, sticker: sticker, status: status };
+    }
+
+    function patInterval() {
+        var v = null;
+        try { v = JSON.parse(localStorage.getItem(PAT_IV_KEY) || "null"); } catch (e) { v = null; }
+        if (!v || typeof v !== "object") v = {};
+        if (typeof v.min !== "number") v.min = 25;
+        if (typeof v.max !== "number") v.max = 90;
+        if (v.min < 1) v.min = 1;
+        if (v.max < v.min) v.max = v.min;
+        return v;
+    }
+
+    function catchUp() {
+        if (catching) return;
+        var now = Date.now();
+        var last = Number(localStorage.getItem(LAST_KEY) || 0);
+        try { localStorage.setItem(LAST_KEY, String(now)); } catch (e) {}
+        if (!last) return;
+        var gap = now - last;
+        if (gap < 120000) return;
+
+        catching = true;
+        var d = mainData();
+        var perm = (d.settings && d.settings.permission) || {};
+        var pool = cardPool();
+        var span = Math.min(gap, 12 * 3600000);
+        var start = now - span;
+        var out = [];
+
+        /* 主动发消息 */
+        if (perm.activeEnabled && (pool.text.length || pool.emoji.length || pool.sticker.length)) {
+            var aMin = Math.max(1, Number(perm.activeMin) || 30);
+            var aMax = Math.max(aMin, Number(perm.activeMax) || aMin);
+            var t = start + (aMin + Math.random() * (aMax - aMin)) * 60000;
+            var guard = 0;
+            while (t < now - 60000 && out.length < 30 && guard++ < 200) {
+                var count = 1 + Math.floor(Math.random() * 3);
+                for (var i = 0; i < count && out.length < 30; i++) {
+                    var r = Math.random();
+                    var msg = null;
+                    if (r < 0.62 && pool.text.length) msg = { from: "ta", type: "text", text: pick(pool.text), status: "" };
+                    else if (r < 0.78 && pool.emoji.length) msg = { from: "ta", type: "text", text: pick(pool.emoji), status: "" };
+                    else if (r < 0.9 && pool.sticker.length) msg = { from: "ta", type: "sticker", text: pick(pool.sticker), status: "" };
+                    else if (pool.text.length) {
+                        var t2 = pick(pool.text);
+                        if (pool.emoji.length) t2 += pick(pool.emoji);
+                        msg = { from: "ta", type: "text", text: t2, status: "" };
+                    }
+                    if (!msg) break;
+                    msg.time = Math.round(t) + i * 1500;
+                    out.push(msg);
+                }
+                t += Math.max(60000, (aMin + Math.random() * (aMax - aMin)) * 60000);
+            }
+        }
+
+        /* 拍一拍 */
+        if (pool.status.length) {
+            var chance = perm.patChance == null ? 30 : Number(perm.patChance);
+            if (chance > 0) {
+                var iv = patInterval();
+                var pMin = Math.max(1, iv.min), pMax = Math.max(pMin, iv.max);
+                var pt = start + (pMin + Math.random() * (pMax - pMin)) * 60000;
+                var g2 = 0;
+                var pats = 0;
+                while (pt < now - 60000 && pats < 6 && g2++ < 60) {
+                    if (Math.random() * 100 < chance) {
+                        out.push({ type: "status", text: "—— " + pick(pool.status) + " ——", time: Math.round(pt) });
+                        pats++;
+                    }
+                    pt += Math.max(60000, (pMin + Math.random() * (pMax - pMin)) * 60000);
+                }
+            }
+        }
+
+        /* 电话（未接来电） */
+        if (perm.callEnabled) {
+            var cMin = Math.max(1, Number(perm.callMin) || 60);
+            var cMax = Math.max(cMin, Number(perm.callMax) || cMin);
+            var ct = start + (cMin + Math.random() * (cMax - cMin)) * 60000;
+            var g3 = 0;
+            var calls = 0;
+            while (ct < now - 60000 && calls < 3 && g3++ < 40) {
+                out.push({ type: "call", text: "未接来电", time: Math.round(ct) });
+                calls++;
+                ct += Math.max(60000, (cMin + Math.random() * (cMax - cMin)) * 60000);
+            }
+        }
+
+        if (!out.length) { catching = false; return; }
+        out.sort(function (a, b) { return (a.time || 0) - (b.time || 0); });
+
+        if (!Array.isArray(d.chatHistory)) d.chatHistory = [];
+        out.forEach(function (m) { d.chatHistory.push(m); });
+        saveMain(d);
+        catching = false;
+
+        if (window.philosReload) setTimeout(function () { window.philosReload(); }, 200);
     }
 
     /* ================= 主题 ================= */
@@ -215,7 +410,7 @@
         setTimeout(refreshPhoneBadge, 40);
     }
 
-    /* ================= 拨出电话：接通 / 未接听 / 对方挂断 ================= */
+    /* ================= 拨出电话 ================= */
     var outCall = { active: false, connected: false, seconds: 0, ticker: null, timer: null, minimized: false, done: false };
 
     function buildOutCall() {
@@ -313,11 +508,10 @@
         var st = $("coutState");
         if (st) st.textContent = "正在呼叫…";
 
-        /* 三种结果：接通 62% / 未接听 23% / 对方挂断 15% */
         var r = Math.random();
         var outcome = r < 0.62 ? "connect" : (r < 0.85 ? "noAnswer" : "rejected");
         var wait;
-        if (outcome === "connect") wait = 1000 + Math.random() * 9000;      /* 10 秒内任意时刻接通 */
+        if (outcome === "connect") wait = 1000 + Math.random() * 9000;
         else if (outcome === "noAnswer") wait = 9000 + Math.random() * 13000;
         else wait = 2500 + Math.random() * 4500;
 
@@ -325,14 +519,11 @@
 
         outCall.timer = setTimeout(function () {
             if (!outCall.active || outCall.done) return;
-
             if (outcome === "connect") {
                 outCall.connected = true;
                 var s = $("coutState");
                 if (s) s.textContent = "通话中 00:00";
                 updateOutPill();
-                var pill = $("philosOutPill");
-                if (pill && outCall.minimized) pill.classList.add("show");
                 outCall.ticker = setInterval(function () {
                     outCall.seconds++;
                     var el = $("coutState");
@@ -341,7 +532,6 @@
                 }, 1000);
                 return;
             }
-
             outCall.done = true;
             clearOutTimers();
             var stt = $("coutState");
@@ -661,11 +851,10 @@
             ".ph-call-text{font-size:14px;line-height:1.5;color:#252b33;word-break:break-word;}" +
             ".ph-call-time{font-size:11.5px;color:rgba(45,55,70,0.55);margin-top:4px;}" +
             ".ph-empty{text-align:center;font-size:13px;color:rgba(45,55,70,0.55);padding:40px 0;}" +
-            ".philos-dot{position:absolute;top:-4px;right:-4px;min-width:17px;height:17px;padding:0 4px;border-radius:9px;background:#ff3b30;color:#fff;font-size:10px;line-height:17px;text-align:center;font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.28);z-index:12;pointer-events:none;box-sizing:border-box;}" +
-            ".wx-unread{position:absolute;top:-4px;right:-4px;min-width:17px;height:17px;padding:0 4px;border-radius:9px;background:#ff3b30;color:#fff;font-size:10px;line-height:17px;text-align:center;font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.28);z-index:12;pointer-events:none;box-sizing:border-box;}" +
-            "[data-philos-theme-row]{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;min-height:52px;}" +
-            "[data-philos-theme-row] > span{font-size:16px;color:var(--text-primary);}" +
-            "[data-philos-theme-row] .switch{flex:0 0 auto;margin:0;}" +
+            ".philos-dot,.wx-unread{position:absolute;top:-4px;right:-4px;min-width:17px;height:17px;padding:0 4px;border-radius:9px;background:#ff3b30;color:#fff;font-size:10px;line-height:17px;text-align:center;font-weight:600;box-shadow:0 1px 4px rgba(0,0,0,.28);z-index:12;pointer-events:none;box-sizing:border-box;}" +
+            "[data-philos-theme-row],[data-philos-ka-row]{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 16px;min-height:52px;}" +
+            "[data-philos-theme-row] > span,[data-philos-ka-row] > span{font-size:16px;color:var(--text-primary);}" +
+            "[data-philos-theme-row] .switch,[data-philos-ka-row] .switch{flex:0 0 auto;margin:0;}" +
             "#cardCats,#cardCats.cat-scroll,[data-sub-chips].ck-chips{display:flex !important;flex-wrap:wrap !important;align-items:center !important;" +
                 "gap:8px !important;overflow:visible !important;overflow-x:visible !important;white-space:normal !important;" +
                 "padding:4px 16px 10px !important;height:auto !important;max-height:none !important;}" +
@@ -863,26 +1052,50 @@
         loadModule("fixes.js");
         buildCatSheet();
         ensureThemeRow();
+        ensureKeepAliveRow();
         normalizeHeroColors();
         syncBubblePreset();
         capIntervals();
         refreshPhoneBadge();
         refreshWxBadgeFallback();
+        tryKeepAlive();
+        setTimeout(catchUp, 1500);
+
         if (unreadTimer) clearInterval(unreadTimer);
         unreadTimer = setInterval(function () {
             if (document.hidden) return;
             ensureThemeRow();
+            ensureKeepAliveRow();
             syncBubblePreset();
             refreshPhoneBadge();
             refreshWxBadgeFallback();
+            try {
+                var last = Number(localStorage.getItem(LAST_KEY) || 0);
+                if (!last || Date.now() - last > 20000) localStorage.setItem(LAST_KEY, String(Date.now()));
+            } catch (e) {}
             if (view && view.classList.contains("show")) { renderAvatar(); renderName(); }
             var fv = document.getElementById("freqView");
             if (fv && fv.classList.contains("show")) ensureFreqReady();
         }, 1500);
+
+        /* 首次点屏幕时启动无声播放（iOS 需要用户手势） */
+        document.addEventListener("pointerdown", function () { tryKeepAlive(); }, { once: true });
+
         document.addEventListener("visibilitychange", function () {
-            if (!document.hidden) { refreshPhoneBadge(); refreshWxBadgeFallback(); syncBubblePreset(); }
+            if (document.hidden) {
+                try { localStorage.setItem(LAST_KEY, String(Date.now())); } catch (e) {}
+                return;
+            }
+            refreshPhoneBadge();
+            refreshWxBadgeFallback();
+            syncBubblePreset();
+            tryKeepAlive();
+            catchUp();
         });
         window.addEventListener("focus", function () { syncBubblePreset(); refreshWxBadgeFallback(); });
+        window.addEventListener("pagehide", function () {
+            try { localStorage.setItem(LAST_KEY, String(Date.now())); } catch (e) {}
+        });
     }
 
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
