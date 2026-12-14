@@ -1,5 +1,5 @@
-/* Philos 电话 v12：无声保活 + 回来补课 + 拨出电话三结果 + 通话小窗最高层 + 微信红点兜底
-   另含：深色开关 / 大组件配色纠正 / 分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 间隔上限 120 */
+/* Philos 电话 v13：保活音频挂 Media Session（灵动岛/锁屏卡片）+ 回来补课 + 拨出电话三结果
+   另含：通话小窗最高层 / 微信红点兜底 / 深色开关 / 大组件配色纠正 / 分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 上限 120 */
 (function () {
     "use strict";
 
@@ -79,8 +79,8 @@
         return /^(data:image\/|https?:\/\/|blob:)/.test(raw) ? raw : "";
     }
 
-    /* ================= 无声保活 ================= */
-    var ka = { audio: null, uri: "" };
+    /* ================= 无声保活 + 灵动岛卡片 ================= */
+    var ka = { audio: null, uri: "", hooked: false };
 
     function silentUri() {
         if (ka.uri) return ka.uri;
@@ -119,19 +119,46 @@
         return a;
     }
 
+    function applyMediaSession() {
+        if (!("mediaSession" in navigator)) return;
+        try {
+            if (window.MediaMetadata) {
+                navigator.mediaSession.metadata = new window.MediaMetadata({
+                    title: "☆Philos",
+                    artist: systemName(),
+                    album: "在线",
+                    artwork: [
+                        { src: "icon-192.png", sizes: "192x192", type: "image/png" },
+                        { src: "icon-512.png", sizes: "512x512", type: "image/png" }
+                    ]
+                });
+            }
+            navigator.mediaSession.playbackState = "playing";
+        } catch (e) {}
+        if (ka.hooked) return;
+        ka.hooked = true;
+        try {
+            navigator.mediaSession.setActionHandler("play", function () { tryKeepAlive(); });
+            navigator.mediaSession.setActionHandler("pause", function () { stopKeepAlive(); });
+            navigator.mediaSession.setActionHandler("stop", function () { stopKeepAlive(); });
+        } catch (e) {}
+    }
+
     function tryKeepAlive() {
         if (localStorage.getItem(KA_KEY) !== "1") return;
         var a = ensureAudio();
         if (!a) return;
         try {
             var p = a.play();
-            if (p && p.catch) p.catch(function () {});
+            if (p && p.then) p.then(applyMediaSession).catch(function () {});
+            else applyMediaSession();
         } catch (e) {}
     }
 
     function stopKeepAlive() {
         if (!ka.audio) return;
         try { ka.audio.pause(); } catch (e) {}
+        try { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused"; } catch (e) {}
     }
 
     function ensureKeepAliveRow() {
@@ -200,7 +227,6 @@
         var start = now - span;
         var out = [];
 
-        /* 主动发消息 */
         if (perm.activeEnabled && (pool.text.length || pool.emoji.length || pool.sticker.length)) {
             var aMin = Math.max(1, Number(perm.activeMin) || 30);
             var aMax = Math.max(aMin, Number(perm.activeMax) || aMin);
@@ -227,15 +253,13 @@
             }
         }
 
-        /* 拍一拍 */
         if (pool.status.length) {
             var chance = perm.patChance == null ? 30 : Number(perm.patChance);
             if (chance > 0) {
                 var iv = patInterval();
                 var pMin = Math.max(1, iv.min), pMax = Math.max(pMin, iv.max);
                 var pt = start + (pMin + Math.random() * (pMax - pMin)) * 60000;
-                var g2 = 0;
-                var pats = 0;
+                var g2 = 0, pats = 0;
                 while (pt < now - 60000 && pats < 6 && g2++ < 60) {
                     if (Math.random() * 100 < chance) {
                         out.push({ type: "status", text: "—— " + pick(pool.status) + " ——", time: Math.round(pt) });
@@ -246,13 +270,11 @@
             }
         }
 
-        /* 电话（未接来电） */
         if (perm.callEnabled) {
             var cMin = Math.max(1, Number(perm.callMin) || 60);
             var cMax = Math.max(cMin, Number(perm.callMax) || cMin);
             var ct = start + (cMin + Math.random() * (cMax - cMin)) * 60000;
-            var g3 = 0;
-            var calls = 0;
+            var g3 = 0, calls = 0;
             while (ct < now - 60000 && calls < 3 && g3++ < 40) {
                 out.push({ type: "call", text: "未接来电", time: Math.round(ct) });
                 calls++;
@@ -1018,6 +1040,7 @@
                 if (h) h.textContent = d.taName;
                 if (window.philosReload) setTimeout(function () { window.philosReload(); }, 120);
                 renderAvatar();
+                applyMediaSession();
             }, 500);
         });
 
@@ -1078,7 +1101,6 @@
             if (fv && fv.classList.contains("show")) ensureFreqReady();
         }, 1500);
 
-        /* 首次点屏幕时启动无声播放（iOS 需要用户手势） */
         document.addEventListener("pointerdown", function () { tryKeepAlive(); }, { once: true });
 
         document.addEventListener("visibilitychange", function () {
