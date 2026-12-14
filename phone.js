@@ -1,5 +1,6 @@
-/* Philos 电话 v13：保活音频挂 Media Session（灵动岛/锁屏卡片）+ 回来补课 + 拨出电话三结果
-   另含：通话小窗最高层 / 微信红点兜底 / 深色开关 / 大组件配色纠正 / 分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 上限 120 */
+/* Philos 电话 v14：保活音频 60 秒循环 + 掉线自动重播守护 + 灵动岛卡片
+   另含：回来补课 / 拨出电话三结果 / 通话小窗最高层 / 微信红点兜底 / 深色开关 / 大组件配色纠正 /
+        分类换行 / 造句分类 / 气泡预设 / 频率页即时 + 上限 120 */
 (function () {
     "use strict";
 
@@ -79,13 +80,13 @@
         return /^(data:image\/|https?:\/\/|blob:)/.test(raw) ? raw : "";
     }
 
-    /* ================= 无声保活 + 灵动岛卡片 ================= */
-    var ka = { audio: null, uri: "", hooked: false };
+    /* ================= 无声保活（60 秒循环） + 灵动岛卡片 + 守护 ================= */
+    var ka = { audio: null, uri: "", hooked: false, guard: null, lastPlay: 0 };
 
     function silentUri() {
         if (ka.uri) return ka.uri;
         try {
-            var rate = 8000, sec = 2, n = rate * sec;
+            var rate = 8000, sec = 60, n = rate * sec;
             var buf = new ArrayBuffer(44 + n);
             var v = new DataView(buf);
             function w(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
@@ -95,9 +96,12 @@
             v.setUint16(32, 1, true); v.setUint16(34, 8, true);
             w(36, "data"); v.setUint32(40, n, true);
             for (var i = 0; i < n; i++) v.setUint8(44 + i, 128);
-            var bytes = new Uint8Array(buf), bin = "";
-            for (var j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
-            ka.uri = "data:audio/wav;base64," + btoa(bin);
+            var bytes = new Uint8Array(buf);
+            var chunks = [];
+            for (var o = 0; o < bytes.length; o += 0x8000) {
+                chunks.push(String.fromCharCode.apply(null, bytes.subarray(o, Math.min(o + 0x8000, bytes.length))));
+            }
+            ka.uri = "data:audio/wav;base64," + btoa(chunks.join(""));
         } catch (e) { ka.uri = ""; }
         return ka.uri;
     }
@@ -148,6 +152,7 @@
         if (localStorage.getItem(KA_KEY) !== "1") return;
         var a = ensureAudio();
         if (!a) return;
+        ka.lastPlay = Date.now();
         try {
             var p = a.play();
             if (p && p.then) p.then(applyMediaSession).catch(function () {});
@@ -159,6 +164,18 @@
         if (!ka.audio) return;
         try { ka.audio.pause(); } catch (e) {}
         try { if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused"; } catch (e) {}
+    }
+
+    /* 守护：每 25 秒检查一次，被系统打断就自动重播；平时保持卡片在 */
+    function startKaGuard() {
+        if (ka.guard) return;
+        ka.guard = setInterval(function () {
+            if (localStorage.getItem(KA_KEY) !== "1") return;
+            var a = ka.audio;
+            if (!a) { tryKeepAlive(); return; }
+            if (a.paused || a.ended) tryKeepAlive();
+            else applyMediaSession();
+        }, 25000);
     }
 
     function ensureKeepAliveRow() {
@@ -1082,6 +1099,7 @@
         refreshPhoneBadge();
         refreshWxBadgeFallback();
         tryKeepAlive();
+        startKaGuard();
         setTimeout(catchUp, 1500);
 
         if (unreadTimer) clearInterval(unreadTimer);
@@ -1114,7 +1132,7 @@
             tryKeepAlive();
             catchUp();
         });
-        window.addEventListener("focus", function () { syncBubblePreset(); refreshWxBadgeFallback(); });
+        window.addEventListener("focus", function () { syncBubblePreset(); refreshWxBadgeFallback(); tryKeepAlive(); });
         window.addEventListener("pagehide", function () {
             try { localStorage.setItem(LAST_KEY, String(Date.now())); } catch (e) {}
         });
